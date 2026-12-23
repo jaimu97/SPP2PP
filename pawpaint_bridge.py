@@ -25,6 +25,7 @@ layers        = []
 samples       = {}
 notes         = []
 cur_channel   = None
+cur_scalars   = {}
 cur_material  = ""
 cur_folder    = ""
 cur_size      = 0
@@ -42,8 +43,11 @@ local function finishLayers(solids, samples)
         if fill then
             name = fill.name
             assert(pp.layers.type(i) == "Fill", "Expected fill: " .. name)
-            assert(pp.fill.setChannelEnabled(i, "albedo", true) ~= false, name)
-            assert(pp.fill.setAlbedo(i, fill.rgb[1], fill.rgb[2], fill.rgb[3]) ~= false, name)
+            assert(pp.fill.setChannelEnabled(i, "albedo", fill.albedo) ~= false, name)
+            for channel,value in pairs(fill.values) do
+                assert(pp.fill.setValue(i, channel, (table.unpack or unpack)(value)) ~= false, name)
+                assert(pp.fill.setChannelEnabled(i, channel, true) ~= false, name)
+            end
             pp.layers.setName(i, name)
         end
         local value = samples[name]
@@ -60,7 +64,13 @@ local function finishLayers(solids, samples)
     pp.log(tostring(converted) .. " imported masks converted to paintable")
 end
 
-local ok, why = pp.project.openMesh(dir .. "/model.fbx", {resolution=project.resolution}, function(result)
+local options = {resolution=project.resolution}
+if #project.materials > 1 then
+    options.materialResolutions = {}
+    for _,m in ipairs(project.materials) do options.materialResolutions[m.name] = m.resolution end
+end
+
+local ok, why = pp.project.openMesh(dir .. "/model.fbx", options, function(result)
     assert(result.ok, result.error)
     assert(not pp.mesh.isMultiTile(), "This test exporter supports single-tile projects only")
     local function load(i)
@@ -79,13 +89,18 @@ local ok, why = pp.project.openMesh(dir .. "/model.fbx", {resolution=project.res
         local solids, used = {}, {}
         for _,layer in ipairs(spec) do used[layer.name] = true end
         for n,layer in ipairs(spec) do
-            if layer.solidAlbedo then
+            if layer.solid then
                 local tag = "__PainterBridgeSolid_" .. n
                 while used[tag] do tag = tag .. "_" end
-                solids[tag] = {name=layer.name, rgb=layer.solidAlbedo}
-                layer.name, layer.solidAlbedo = tag, nil
+                local hasAlbedo = layer.solid.albedo ~= nil or (layer.channels ~= nil and layer.channels.albedo ~= nil)
+                solids[tag] = {name=layer.name, values=layer.solid, albedo=hasAlbedo}
+                layer.name, layer.solid = tag, nil
             end
-            if layer.channels then layer.channels.albedo = base .. layer.channels.albedo end
+            if layer.channels then
+                local paths = {}
+                for channel,file in pairs(layer.channels) do paths[channel] = base .. file end
+                layer.channels = paths
+            end
             for _,mask in ipairs(layer.masks or {}) do mask.path = base .. mask.path end
         end
         local job, reason = pp.import.layers(index, spec, function(r)
@@ -106,14 +121,10 @@ assert(ok, why)
 '''
 
 
-def save_png(node, index, is_mask):
-    global cur_channel, cur_folder, cur_size
-    if is_mask == True:
-        prefix = "mask-" + str(index)
-        channel = None
-    else:
-        prefix = "layer-" + str(index)
-        channel = cur_channel
+# channel is None for the mask
+def save_png(node, prefix, channel):
+    global cur_folder, cur_size
+    is_mask = channel is None
     # get the size log2
     size_log2 = 0
     if cur_size == 512:
@@ -172,12 +183,85 @@ def check_mask(path):
         return -1
 
 
-# returns the colour if the layer is just one colour, otherwise None
-def get_solid_colour(node):
+# checks if nothing at all is painted in the image no point importing it if so y'know?
+def is_empty(path):
+    image = QImage(path)
+    if image.isNull() or not image.hasAlphaChannel():
+        return False
+    # keep the converted image in a variable, its pixels are freed with it
+    image = image.convertToFormat(QImage.Format.Format_Alpha8)
+    alpha = bytes(image.constBits())
+    return alpha.count(0) == len(alpha)
+
+
+# check if the image is just more or less one colour
+def is_flat(path):
+    image = QImage(path)
+    if image.isNull():
+        return False
+    image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = bytes(image.constBits())
+    for c in range(3):
+        values = pixels[c::4]
+        if max(values) - min(values) > 2:
+            return False
+    return True
+
+
+# exports the final normals (baked + normal channel + height) as one map
+# pawpaint can't combine normals between layers unforgutnaltey
+# doing it per layer would lose the baked ones 
+def save_normals():
+    global notes, cur_material, cur_folder
+    channels = []
+    for c in ["R", "G", "B"]:
+        channels.append({"destChannel": c, "srcChannel": c,
+                         "srcMapType": "virtualMap", "srcMapName": "Normal_OpenGL"})
+    config = {
+        "exportShaderParams":  False,
+        "exportPath":          cur_folder,
+        "defaultExportPreset": "BridgeNormal",
+        "exportList":          [{"rootPath": cur_material}],
+        "exportPresets":       [{
+            "name": "BridgeNormal",
+            "maps": [{"fileName": "normal", "channels": channels}]
+            }],
+        "exportParameters": [{
+            "parameters":   {
+                "fileFormat":       "png",
+                "bitDepth":         "8",
+                "dithering":        False,
+                "paddingAlgorithm": "infinite"}
+        }]
+    }
+    try:
+        result = ex.export_project_textures(config)
+    except ValueError as err:
+        notes.append(cur_material + ": normals skipped: " + str(err))
+        return None
+    if result.status == ex.ExportStatus.Cancelled:
+        raise RuntimeError("Export cancelled")
+    if result.status != ex.ExportStatus.Success:
+        notes.append(cur_material + ": normals skipped: " + result.message)
+        return None
+    files = []
+    for textures in result.textures.values():
+        files.extend(textures)
+    if len(files) != 1:
+        notes.append(cur_material + ": normals skipped: expected one map, found " + str(files))
+        return None
+    if is_flat(files[0]):
+        os.remove(files[0])
+        return None
+    return os.path.basename(files[0])
+
+
+# returns the values if the layer is just one colour in this channel, otherwise None
+def get_solid_colour(node, channel):
     global cur_channel, cur_material, cur_has_tiles
     if not isinstance(node, ls.FillLayerNode):
         return None
-    if cur_channel not in node.active_channels:
+    if channel not in node.active_channels:
         return None
     if len(node.content_effects()) > 0:
         return None
@@ -194,10 +278,12 @@ def get_solid_colour(node):
             return None
     if cur_has_tiles == True and len(node.get_geometry_mask_enabled_uv_tiles()) == 0:
         return None
-    fill = node.get_source(cur_channel)
+    fill = node.get_source(channel)
     if not isinstance(fill, source.SourceUniformColor):
         return None
     colour = fill.get_color()
+    if channel != cur_channel:
+        return [colour.value_raw[0]]
     if colour.color_space != None:
         return list(colour.sRGB)
     return list(colour.value_raw)
@@ -205,7 +291,7 @@ def get_solid_colour(node):
 
 # exports one layer and then its children
 def do_layer(node, parent):
-    global layers, samples, notes, cur_channel, cur_material, cur_folder
+    global layers, samples, notes, cur_channel, cur_scalars, cur_material, cur_folder
     # the index of this layer
     index = len(layers) + 1
     # check if it is a group
@@ -232,20 +318,46 @@ def do_layer(node, parent):
         row["blendMode"] = mode
     else:
         notes.append(cur_material + "/" + node.get_name() + ": " + mode + " imported as Normal")
-    # check if it is a solid colour
-    if get_solid_colour(node) != None:
-        row["solidAlbedo"] = get_solid_colour(node)
-    else:
+    # get every channel as either a solid value or an image
+    channels = {"albedo": cur_channel}
+    channels.update(cur_scalars)
+    solid = {}
+    images = {}
+    overrides = {}
+    for name, channel in channels.items():
         if is_group == False:
-            try:
-                image = save_png(node, index, False)
-            except Exception as e:
-                raise e
-            row["channels"] = {"albedo": image}
+            if isinstance(node, ls.FillLayerNode):
+                if channel not in node.active_channels and len(node.content_effects()) == 0:
+                    continue
+            value = get_solid_colour(node, channel)
+            if value != None:
+                solid[name] = value
+            else:
+                prefix = "layer-" + str(index)
+                if name != "albedo":
+                    prefix = prefix + "-" + name
+                image = save_png(node, prefix, channel)
+                if name != "albedo" and is_empty(os.path.join(cur_folder, image)):
+                    os.remove(os.path.join(cur_folder, image))
+                    continue
+                images[name] = image
+        # roughness and metallic have their own blend mode and opacity
+        if name != "albedo":
+            mode = node.get_blending_mode(channel).name
+            if mode not in ["Normal", "Multiply", "Screen", "Overlay"]:
+                notes.append(cur_material + "/" + node.get_name() + " (" + name + "): " + mode + " imported as Normal")
+                mode = "Normal"
+            overrides[name] = {"blendMode": mode, "opacity": node.get_opacity(channel)}
+    if isinstance(node, ls.FillLayerNode):
+        row["solid"] = solid
+    if len(images) > 0:
+        row["channels"] = images
+    if len(overrides) > 0:
+        row["channelOverrides"] = overrides
     # check if it has a mask
     if node.has_mask() == True:
         try:
-            image = save_png(node, index, True)
+            image = save_png(node, "mask-" + str(index), None)
         except Exception as e:
             raise e
         value = check_mask(os.path.join(cur_folder, image))
@@ -276,7 +388,7 @@ def do_layer(node, parent):
 
 # does the whole fucking export
 def export_open_project():
-    global layers, samples, notes, cur_channel, cur_material, cur_folder, cur_size, cur_has_tiles
+    global layers, samples, notes, cur_channel, cur_scalars, cur_material, cur_folder, cur_size, cur_has_tiles
     # open the project, dummy
     if project.is_open() == False or not project.file_path() or project.is_busy() == True:
         raise ValueError("Open a saved .spp and wait for Painter to finish loading.")
@@ -316,6 +428,11 @@ def export_open_project():
                         found_channel = True
             if not cur_channel:
                 raise ValueError("No base colour or diffuse channel in " + cur_material)
+            cur_scalars = {}
+            if stack.has_channel(ts.ChannelType.Roughness):
+                cur_scalars["roughness"] = ts.ChannelType.Roughness
+            if stack.has_channel(ts.ChannelType.Metallic):
+                cur_scalars["metallic"] = ts.ChannelType.Metallic
             os.mkdir(cur_folder)
 
             # get res
@@ -384,6 +501,11 @@ def export_open_project():
                 if reference.status != ex.ExportStatus.Success:
                     notes.append(cur_material + ": reference image skipped: " + reference.message)
 
+            # the normals go in their own fill layer at the good bottom it is
+            normals = save_normals()
+            if normals != None:
+                layers.append({"name": "Painter normals", "type": "Fill", "channels": {"normal": normals}})
+
             # export the layers backwards because pawpaint starts at the bottom
             # like most people using it (not me tho)
             j = len(ls.get_root_layer_nodes(stack)) - 1
@@ -405,20 +527,16 @@ def export_open_project():
             mat_data           = {}
             mat_data["name"]   = mat.name()
             mat_data["folder"] = sub
+            mat_data["resolution"] = cur_size
             materials.append(mat_data)
 
-        # check all the resolutions are the same
         if len(resolutions) == 0:
-            raise ValueError("Expected materials with one common resolution.")
-        for a in resolutions:
-            for b in resolutions:
-                if a != b:
-                    raise ValueError("Expected materials with one common resolution.")
+            raise ValueError("No texture sets found.")
 
         # write the project json
         data               = {}
         data["materials"]  = materials
-        data["resolution"] = resolutions[0]
+        data["resolution"] = max(resolutions)
         f = open(os.path.join(root, "project.json"), "w", encoding="utf-8")
         f.write(json.dumps(data, indent=2))
         f.close()

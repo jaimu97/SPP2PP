@@ -6,7 +6,7 @@ Horrible human-made code I clobbered together after I had one of those headaches
 
 Basically expects the project to be *specifically* one of Kokou's avatars because that's all I've tested at the moment.
 
-Doesn't do any kind of normals or anything yet, haven't tested if PP (lol) supports them in the same way.
+Roughness and metallic are exported per layer with the same masks. Normals (baked, painted and height) are exported as one combined map in a "Painter normals" fill layer, because PP (lol) can't combine normals between layers.
 
 All it does is take the base colour of a paint layer and mask, exports the mask to an image, and copies the colour to a json file.
 
